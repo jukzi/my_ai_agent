@@ -1511,6 +1511,8 @@
           <div class="field">
             <label for="cfgApiMode">API-Format</label>
             <select id="cfgApiMode"><option value="responses">Responses</option><option value="chat">Chat Completions</option></select>
+            <label for="cfgHostedTools">Responses server tools (JSON; [] disables)</label>
+            <textarea id="cfgHostedTools" rows="2"></textarea>
             <label for="cfgBaseUrl">API Base URL</label>
             <input type="text" id="cfgBaseUrl" placeholder="https://openrouter.ai/api/v1" />
           </div>
@@ -4593,9 +4595,16 @@
         id:i.call_id, type:'function', function:{name:i.name, arguments:i.arguments}
       }));
       const u = data.usage;
-      return {...data, choices:[{message:{content, tool_calls}}], usage:u && {...u,
+      return {...data, choices:[{message:{content, tool_calls, hostedCalls:data.output.filter(i => i.type !== 'function_call' && i.type?.endsWith('_call')).map(({type,status}) => ({type,status})), citations:data.output.filter(i => i.type === 'message').flatMap(i => (i.content ?? []).flatMap(p => p.annotations ?? [])).filter(a => a.type === 'url_citation').map(({url,title}) => ({url,title}))}}], usage:u && {...u,
         prompt_tokens:u.input_tokens, completion_tokens:u.output_tokens,
         prompt_tokens_details:u.input_tokens_details, completion_tokens_details:u.output_tokens_details}};
+    }
+    const defaultHostedTools = [{type:'web_search'}];
+    function parseHostedTools(text) {
+      const tools = JSON.parse(text);
+      if (!Array.isArray(tools) || tools.some(t => !t || !/^[a-z][a-z0-9_]*$/.test(t.type ?? '') || t.type === 'function'))
+        throw new Error('Expected an array of hosted tool definitions.');
+      return tools;
     }
     function serializeChatPayload(messages, tools) {
       return JSON.stringify(apiPayload(state.config.apiMode, state.config.model || DEFAULT_CONFIG.model,
@@ -4662,6 +4671,10 @@
       const rateKey = JSON.stringify([baseUrl, model]);
       const payload = apiPayload(mode, model, messages, tools, state.config.temperature ?? undefined);
       if (mode !== 'chat' && !chain) payload.store = false;
+      if (mode !== 'chat' && chain) {
+        const hosted = state.config.hostedTools ?? defaultHostedTools;
+        if (hosted.length) payload.tools = [...(payload.tools ?? []), ...hosted];
+      }
       if (mode !== 'chat' && chain) payload.stream = true;
       const signature = JSON.stringify([rateKey, headers.Authorization]);
       const cursor = chain && mode !== 'chat' ? responseChains.get(chat) : null;
@@ -4826,6 +4839,7 @@
             id: uid('msg'),
             role: 'assistant',
             content: msg.content || '',
+            hostedCalls: msg.hostedCalls, citations: msg.citations,
             modelTimeMs: Math.round(modelTimeMs),
             tool_calls: rawToolCalls.map((tc) => {
               let parsed = {};
@@ -5301,6 +5315,8 @@
               <div class="msg-meta"><span>Agent</span><span>${time}</span><button type="button" class="btn btn-sm" data-copy-message="${escapeHtml(m.id)}" title="Nachricht als Text und HTML kopieren">Kopieren</button></div>
               ${m.content?.trim() ? `<div class="msg-bubble${Number.isFinite(m.modelTimeMs) ? ' has-response-timing' : ''}"><div class="md-body">${renderMarkdown(m.content)}</div>${Number.isFinite(m.modelTimeMs) ? `<div class="response-timing"><span class="response-time-badge" title="KI-Antwortzeit ohne Tool-Laufzeiten">◷ ${(m.modelTimeMs / 1000).toLocaleString('de-DE', {minimumFractionDigits: 1, maximumFractionDigits: 1})} s</span></div>` : ''}</div>` : ''}
               ${m === state.chat.at(-1) && canRetryChat(m) ? `<button type="button" class="btn btn-outline btn-sm" data-retry-chat>Erneut versuchen</button>` : ""}
+              ${(m.hostedCalls ?? []).map(c => `<div class="msg-meta">Server: ${escapeHtml(c.type)} · ${escapeHtml(c.status ?? '')}</div>`).join('')}
+              ${(m.citations ?? []).filter(c => /^https?:\/\//i.test(c.url)).map(c => `<div class="msg-meta"><a href="${escapeHtml(c.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(c.title || c.url)}</a></div>`).join('')}
               ${toolRows[index] ? "" : toolsHtml}
             </div>
           `;
@@ -5710,6 +5726,7 @@
 
     function openSettings() {
       renderToolSettings();
+      $('#cfgHostedTools').value = JSON.stringify(state.config.hostedTools ?? defaultHostedTools);
       $('#cfgApiMode').value = state.config.apiMode ?? 'responses';
       $('#cfgBaseUrl').value = state.config.baseUrl;
       $('#cfgApiKey').value = state.config.apiKey;
@@ -5729,6 +5746,10 @@
     }
 
     function saveSettingsFromModal() {
+      let hosted;
+      try { hosted = parseHostedTools($('#cfgHostedTools').value); }
+      catch (err) { toast('Server tools: ' + err.message, 'warn'); return; }
+      state.config.hostedTools = hosted;
       state.config.apiMode = $('#cfgApiMode').value;
       state.config.baseUrl = $('#cfgBaseUrl').value.trim() || DEFAULT_CONFIG.baseUrl;
       state.config.apiKey = $('#cfgApiKey').value.trim();
