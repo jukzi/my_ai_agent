@@ -4599,7 +4599,7 @@
         prompt_tokens:u.input_tokens, completion_tokens:u.output_tokens,
         prompt_tokens_details:u.input_tokens_details, completion_tokens_details:u.output_tokens_details}};
     }
-    const defaultHostedTools = [{type:'web_search'}];
+    const defaultHostedTools = [{type:'web_search'}, {type:'code_interpreter', container:{type:'auto'}}];
     function parseHostedTools(text) {
       const tools = JSON.parse(text);
       if (!Array.isArray(tools) || tools.some(t => !t || !/^[a-z][a-z0-9_]*$/.test(t.type ?? '') || t.type === 'function'))
