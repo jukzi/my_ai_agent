@@ -4601,6 +4601,50 @@
       return JSON.stringify(apiPayload(state.config.apiMode, state.config.model || DEFAULT_CONFIG.model,
         messages, tools, state.config.temperature ?? undefined));
     }
+    async function readResponsesStream(body, onDelta) {
+      const reader = body.getReader();
+      const decoder = new TextDecoder();
+      let pending = '';
+      try {
+        while (true) {
+          const {value, done} = await reader.read();
+          pending += decoder.decode(value, {stream: !done});
+          let boundary;
+          while ((boundary = /\r?\n\r?\n/.exec(pending))) {
+            const frame = pending.slice(0, boundary.index);
+            pending = pending.slice(boundary.index + boundary[0].length);
+            const json = frame.split(/\r?\n/).filter(line => line.startsWith('data:'))
+              .map(line => line.slice(5).replace(/^ /, '')).join('\n');
+            if (!json || json === '[DONE]') continue;
+            const event = JSON.parse(json);
+            if (event.type === 'response.output_text.delta' || event.type === 'response.refusal.delta') onDelta(event.delta);
+            if (event.type === 'response.completed') return event.response;
+            if (event.type === 'response.failed' || event.type === 'response.incomplete') return event.response;
+            if (event.type === 'error') throw new Error(event.message || event.error?.message || 'Responses stream failed.');
+          }
+          if (done) throw new Error('Responses stream ended without a completed response.');
+        }
+      } finally {
+        try { await reader.cancel(); } catch {}
+        reader.releaseLock();
+      }
+    }
+    const streamingText = new WeakMap();
+    function renderStreamingText(container) {
+      const text = streamingText.get(activeChat);
+      let row = container.querySelector('[data-streaming-reply]');
+      if (!text) { row?.remove(); return; }
+      const atBottom = container.scrollHeight - container.clientHeight - container.scrollTop <= 24;
+      if (!row) {
+        row = document.createElement('div');
+        row.className = 'msg-row assistant';
+        row.dataset.streamingReply = '';
+        row.innerHTML = '<div class="msg-meta">Agent</div><div class="msg-bubble" style="white-space: pre-wrap"></div>';
+        container.append(row);
+      }
+      row.lastElementChild.textContent = text;
+      if (atBottom) container.scrollTop = container.scrollHeight;
+    }
     const responseChains = new WeakMap();
     const responseIds = new WeakMap();
     async function callChatApi(messages, tools, signal, chat = activeChat, chain = false) {
@@ -4618,6 +4662,7 @@
       const rateKey = JSON.stringify([baseUrl, model]);
       const payload = apiPayload(mode, model, messages, tools, state.config.temperature ?? undefined);
       if (mode !== 'chat' && !chain) payload.store = false;
+      if (mode !== 'chat' && chain) payload.stream = true;
       const signature = JSON.stringify([rateKey, headers.Authorization]);
       const cursor = chain && mode !== 'chat' ? responseChains.get(chat) : null;
       const anchor = cursor && cursor.signature === signature ? messages.findLastIndex(m => m.responseId === cursor.id) : -1;
@@ -4649,9 +4694,21 @@
         signal,
       });
 
-      const text = await res.text();
-      let data;
-      try { data = JSON.parse(text); } catch { data = null; }
+      let text, data;
+      if (payload.stream && res.ok && res.headers.get('content-type')?.includes('text/event-stream')) {
+        try {
+          data = await readResponsesStream(res.body, delta => {
+            streamingText.set(chat, (streamingText.get(chat) ?? '') + delta);
+            if (chat === activeChat) renderStreamingText($('#chatMessages'));
+          });
+        } finally {
+          streamingText.delete(chat);
+          if (chat === activeChat) renderStreamingText($('#chatMessages'));
+        }
+      } else {
+        text = await res.text();
+        try { data = JSON.parse(text); } catch { data = null; }
+      }
       if (res.ok) {
         if (mode !== "chat") {
           if (data?.status === "failed" || data?.status === "incomplete" || !Array.isArray(data?.output))
@@ -5288,6 +5345,7 @@
         i=j;
       }
       container.innerHTML = groups.join('');
+      renderStreamingText(container);
 
       for (const el of container.querySelectorAll('.tool-card-body > [data-tool-text]')) {
         el.textContent = toolText[Number(el.dataset.toolText)] ?? '';
