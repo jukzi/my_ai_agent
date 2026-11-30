@@ -4394,6 +4394,7 @@
               function: { name: tc.name, arguments: tc.rawArgs || JSON.stringify(tc.args || {}) },
             }));
           }
+          if (responseIds.has(m)) Object.defineProperty(msgObj, "responseId", {value:responseIds.get(m)});
           msgs.push(msgObj);
           // Immediately follow with tool result messages (strict OpenAI/Mistral ordering)
           if (m.tool_calls && m.tool_calls.length) {
@@ -4574,7 +4575,7 @@
     function apiPayload(mode, model, messages, tools, temperature) {
       if (mode === 'chat') return {model, messages, temperature: temperature ?? 0.2,
         tools: tools.length ? tools : undefined, tool_choice: tools.length ? 'auto' : undefined};
-      return {model, store: false, temperature, input: messages.flatMap(m => {
+      return {model, store: true, temperature, input: messages.flatMap(m => {
         if (m.role === 'tool') return [{type:'function_call_output', call_id:m.tool_call_id, output:m.content}];
         const content = Array.isArray(m.content) ? m.content.map(p => p.type === 'image_url'
           ? {type:'input_image', image_url:p.image_url.url, detail:p.image_url.detail ?? 'auto'}
@@ -4600,7 +4601,9 @@
       return JSON.stringify(apiPayload(state.config.apiMode, state.config.model || DEFAULT_CONFIG.model,
         messages, tools, state.config.temperature ?? undefined));
     }
-    async function callChatApi(messages, tools, signal, chat = activeChat) {
+    const responseChains = new WeakMap();
+    const responseIds = new WeakMap();
+    async function callChatApi(messages, tools, signal, chat = activeChat, chain = false) {
       const baseUrl = (state.config.baseUrl || DEFAULT_CONFIG.baseUrl).replace(/\/+$/, '');
       const mode = state.config.apiMode;
       const url = baseUrl + apiRoute(mode);
@@ -4613,7 +4616,21 @@
 
       const model = state.config.model || DEFAULT_CONFIG.model;
       const rateKey = JSON.stringify([baseUrl, model]);
-      const body = serializeChatPayload(messages, tools);
+      const payload = apiPayload(mode, model, messages, tools, state.config.temperature ?? undefined);
+      if (mode !== 'chat' && !chain) payload.store = false;
+      const signature = JSON.stringify([rateKey, headers.Authorization]);
+      const cursor = chain && mode !== 'chat' ? responseChains.get(chat) : null;
+      const anchor = cursor && cursor.signature === signature ? messages.findLastIndex(m => m.responseId === cursor.id) : -1;
+      const prefix = entries => JSON.stringify(entries.slice(1));
+      if (anchor > 0 && cursor.prefix === prefix(messages.slice(0, anchor))) {
+        const delta = apiPayload(mode, model, messages.slice(anchor + 1), []).input;
+        if (delta.length) {
+          payload.input = delta;
+          payload.instructions = messages[0].content;
+          payload.previous_response_id = cursor.id;
+        }
+      }
+      const body = JSON.stringify(payload);
       const limit = await resolveContextLimit(baseUrl, model);
       signal.throwIfAborted();
       const kb = bytes => (bytes / 1000).toLocaleString('de-DE', {maximumFractionDigits: 1}) + ' KB';
@@ -4639,6 +4656,10 @@
         if (mode !== "chat") {
           if (data?.status === "failed" || data?.status === "incomplete" || !Array.isArray(data?.output))
             throw new Error(data?.error?.message || data?.incomplete_details?.reason || "Ungültige Responses-API-Antwort.");
+          if (chain) {
+            if (typeof data.id !== 'string' || !data.id) throw new Error('Der Responses-Endpunkt liefert keine Antwort-ID für Folgeanfragen.');
+            responseChains.set(chat, {id:data.id, signature, prefix:prefix(messages)});
+          }
           data = normalizeResponses(data);
         }
         updatePayload(data?.choices?.[0]?.message);
@@ -4649,6 +4670,11 @@
       }
       if (!res.ok) {
         const errMsg = data?.error?.message || data?.message || text || `HTTP ${res.status}`;
+        if (payload.previous_response_id && [400, 404, 410].includes(res.status) &&
+            (data?.error?.param === 'previous_response_id' || /previous.response|response.*not found/i.test(errMsg))) {
+          responseChains.delete(chat);
+          return callChatApi(messages, tools, signal, chat, chain);
+        }
         const err = new Error(errMsg);
         err.status = res.status;
         throw err;
@@ -4696,7 +4722,7 @@
       const request = async (messages, tools) => {
         const started = performance.now();
         try {
-          return await retry(() => callChatApi(messages, tools, controller.signal, chat), 'API');
+          return await retry(() => callChatApi(messages, tools, controller.signal, chat, true), 'API');
         } finally {
           modelTimeMs += performance.now() - started;
         }
@@ -4767,6 +4793,7 @@
             timestamp: Date.now(),
           };
 
+          if (responseChains.get(chat)?.id === data.id && data.id) responseIds.set(assistantEntry, data.id);
           chat.messages.push(assistantEntry);
           saveChat();
           if (chat === activeChat) renderChat();
